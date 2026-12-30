@@ -16,6 +16,11 @@ app.secret_key = os.getenv("SECRET_KEY")
 # (notably fixes common macOS certificate verification failures).
 mongo = PyMongo(app, tlsCAFile=certifi.where())
 
+# Health check endpoint for CI/CD deployment verification
+@app.route('/health', methods=['GET'])
+def health():
+    return {"status": "healthy"}, 200
+
 # Home page -> list students
 @app.route('/')
 def index():
