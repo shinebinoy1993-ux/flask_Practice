@@ -75,3 +75,164 @@ jobs:
           context: .
           push: true
           tags: ${{ steps.login-ecr.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+
+  deploy:
+    name: Deploy to AWS EC2
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Store application secrets in Parameter Store
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          aws ssm put-parameter \
+            --name "/flask-cicd/MONGO_URI" \
+            --type SecureString \
+            --value "$MONGO_URI" \
+            --overwrite \
+            --no-cli-pager
+
+          aws ssm put-parameter \
+            --name "/flask-cicd/SECRET_KEY" \
+            --type SecureString \
+            --value "$SECRET_KEY" \
+            --overwrite \
+            --no-cli-pager
+
+      - name: Deploy application through AWS Systems Manager
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          cat > deploy.sh <<'REMOTE'
+          #!/bin/bash
+          set -euo pipefail
+
+          REGION="ap-south-1"
+          REGISTRY="456816079764.dkr.ecr.ap-south-1.amazonaws.com"
+          REPOSITORY="flask-student-app"
+          IMAGE_URI="${REGISTRY}/${REPOSITORY}:${IMAGE_TAG}"
+
+          echo "Retrieving application configuration..."
+
+          MONGO_URI=$(aws ssm get-parameter \
+            --name "/flask-cicd/MONGO_URI" \
+            --with-decryption \
+            --region "$REGION" \
+            --query 'Parameter.Value' \
+            --output text)
+
+          SECRET_KEY=$(aws ssm get-parameter \
+            --name "/flask-cicd/SECRET_KEY" \
+            --with-decryption \
+            --region "$REGION" \
+            --query 'Parameter.Value' \
+            --output text)
+
+          mkdir -p /opt/flask-student-app
+          umask 077
+
+          printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' \
+            "$MONGO_URI" "$SECRET_KEY" \
+            > /opt/flask-student-app/.env
+
+          echo "Logging in to Amazon ECR..."
+
+          aws ecr get-login-password --region "$REGION" |
+            docker login --username AWS --password-stdin "$REGISTRY"
+
+          echo "Pulling application image..."
+
+          docker pull "$IMAGE_URI"
+
+          echo "Replacing existing application container..."
+
+          docker stop flask-student-app || true
+          docker rm flask-student-app || true
+
+          docker run -d \
+            --name flask-student-app \
+            --restart unless-stopped \
+            --env-file /opt/flask-student-app/.env \
+            -p 5000:5000 \
+            "$IMAGE_URI"
+
+          echo "Checking application health..."
+
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/health; then
+              echo "Deployment and health check successful."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Application health check failed."
+          docker logs flask-student-app
+          exit 1
+          REMOTE
+
+          sed -i "s|\${IMAGE_TAG}|${IMAGE_TAG}|g" deploy.sh
+
+          python3 - <<'PY'
+          import base64
+          import json
+
+          with open("deploy.sh", "rb") as file:
+              script = base64.b64encode(file.read()).decode()
+
+          command = f"echo '{script}' | base64 -d | sudo bash"
+
+          with open("ssm-parameters.json", "w") as file:
+              json.dump({"commands": [command]}, file)
+          PY
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids i-028f2c418be5d9cf1 \
+            --document-name AWS-RunShellScript \
+            --parameters file://ssm-parameters.json \
+            --region ap-south-1 \
+            --query 'Command.CommandId' \
+            --output text)
+
+          echo "SSM deployment command: $COMMAND_ID"
+
+          for attempt in $(seq 1 60); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id i-028f2c418be5d9cf1 \
+              --region ap-south-1 \
+              --query 'Status' \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment status: $STATUS"
+
+            case "$STATUS" in
+              Success|Failed|Cancelled|TimedOut)
+                break
+                ;;
+            esac
+
+            sleep 5
+          done
+
+          aws ssm get-command-invocation \
+            --command-id "$COMMAND_ID" \
+            --instance-id i-028f2c418be5d9cf1 \
+            --region ap-south-1 \
+            --query '[Status,StandardOutputContent,StandardErrorContent]' \
+            --output json
+
+          if [ "$STATUS" != "Success" ]; then
+            echo "EC2 deployment failed."
+            exit 1
+          fi
+
+          echo "EC2 deployment completed successfully."
