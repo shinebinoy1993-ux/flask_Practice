@@ -38,7 +38,7 @@ def client():
 def test_home_page(client):
     response = client.get('/')
     assert response.status_code == 200
-    assert b"Wrong Student" in response.data
+    assert b"Test Student" in response.data
 
 
 def test_add_student(client):
