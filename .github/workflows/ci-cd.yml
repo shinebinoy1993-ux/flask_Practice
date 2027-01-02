@@ -236,3 +236,116 @@ jobs:
           fi
 
           echo "EC2 deployment completed successfully."
+
+
+          
+  notify:
+    name: Send CI-CD Email Notification
+    needs:
+      - test
+      - build-and-push
+      - deploy
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ap-south-1
+
+      - name: Prepare customized email notification
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build-and-push.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SENDER: shinebinoy1993@gmail.com
+          RECIPIENT: shinebinoy1993@gmail.com
+        run: |
+          if [ "$TEST_RESULT" != "success" ]; then
+            STAGE="TEST"
+            STATUS="FAILED"
+          elif [ "$BUILD_RESULT" != "success" ]; then
+            STAGE="BUILD / ECR PUSH"
+            STATUS="FAILED"
+          elif [ "$DEPLOY_RESULT" != "success" ]; then
+            STAGE="EC2 DEPLOYMENT"
+            STATUS="FAILED"
+          else
+            STAGE="ALL STAGES"
+            STATUS="SUCCESS"
+          fi
+
+          if [ "$STATUS" = "SUCCESS" ]; then
+            SUBJECT="[SUCCESS] Flask CI/CD Deployment Completed"
+            MESSAGE="SUCCESS: Flask application deployed successfully.
+
+          Commit SHA: $COMMIT_SHA
+          Branch: $BRANCH
+          Docker image: flask-student-app:$COMMIT_SHA
+          EC2 instance: i-028f2c418be5d9cf1
+          Failed stage: None
+          Test result: $TEST_RESULT
+          Build result: $BUILD_RESULT
+          Deployment result: $DEPLOY_RESULT
+
+          Pipeline run: $RUN_URL"
+          else
+            SUBJECT="[FAILURE] Flask CI/CD Pipeline Failed"
+            MESSAGE="FAILURE: Flask CI/CD pipeline did not complete successfully.
+
+          Failed stage: $STAGE
+          Commit SHA: $COMMIT_SHA
+          Branch: $BRANCH
+          Docker image tag: $COMMIT_SHA
+          EC2 instance: i-028f2c418be5d9cf1
+          Test result: $TEST_RESULT
+          Build result: $BUILD_RESULT
+          Deployment result: $DEPLOY_RESULT
+
+          Investigate the pipeline logs:
+          $RUN_URL"
+          fi
+
+          export SUBJECT MESSAGE SENDER RECIPIENT
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          email = {
+              "FromEmailAddress": os.environ["SENDER"],
+              "Destination": {
+                  "ToAddresses": [os.environ["RECIPIENT"]]
+              },
+              "Content": {
+                  "Simple": {
+                      "Subject": {
+                          "Data": os.environ["SUBJECT"],
+                          "Charset": "UTF-8"
+                      },
+                      "Body": {
+                          "Text": {
+                              "Data": os.environ["MESSAGE"],
+                              "Charset": "UTF-8"
+                          }
+                      }
+                  }
+              }
+          }
+
+          with open("ses-email.json", "w") as file:
+              json.dump(email, file)
+          PY
+
+      - name: Send email through Amazon SES
+        run: |
+          aws sesv2 send-email \
+            --cli-input-json file://ses-email.json \
+            --region ap-south-1 \
+            --no-cli-pager
+
